@@ -27,6 +27,7 @@ A full-chain offensive security assessment of the **Thndr internal Operator Cons
   - [F5 — Privilege Escalation to `flag-keeper` (Partial)](#f5--privilege-escalation-to-flag-keeper-partial)
 - [Remediation Priorities](#remediation-priorities)
 - [Lessons Learned & Hardening Recommendations](#lessons-learned--hardening-recommendations)
+- [Questions Reviewers Ask](#questions-reviewers-ask)
 - [Appendix A — Captured Flags](#appendix-a--captured-flags)
 - [Appendix B — Environment Notes](#appendix-b--environment-notes)
 - [Author](#author)
@@ -360,6 +361,65 @@ spec:
 **Secrets.** Move flag-style material out of ConfigMaps (plaintext etcd values) into Secrets or, preferably, an external manager (AWS Secrets Manager / HashiCorp Vault) accessed via short-lived OIDC-traded credentials; enable etcd encryption at rest.
 
 **Observability.** Enable Kubernetes audit logging at `RequestResponse` for `secrets`, `pods/exec`, `pods/log`, and `TokenRequest`; every action in this report would have produced a clearly anomalous audit trail. Alert on any non-controller principal performing `pods/exec` or `TokenRequest`.
+
+---
+
+## Questions Reviewers Ask
+
+Short answers to the technical questions this engagement usually raises. Each one is tied to evidence in the findings above.
+
+### 1. How did SQL injection lead to RCE, and how did you confirm you were in a container rather than on the host?
+
+**The SQL injection did not execute code by itself, and the report doesn't claim it did.** F1 was an authentication bypass. It gave me an operator session, and that session exposed `/diag`, an admin-only feature that passed input to a shell (F2). This is the most common real-world path from SQLi to RCE: the injection unlocks a privileged feature, and that feature is the weaker link.
+
+A direct SQLi-to-RCE path depends on the database engine and its privileges:
+
+| Engine | Direct route to code execution | Precondition |
+|---|---|---|
+| Microsoft SQL Server | `xp_cmdshell` through stacked queries | `sysadmin`, or the procedure already enabled |
+| MySQL / MariaDB | `SELECT ... INTO OUTFILE` writes a web shell | `FILE` privilege, writable web root, `secure_file_priv` unset |
+| PostgreSQL | `COPY ... FROM PROGRAM` | Superuser or `pg_execute_server_program` |
+| SQLite (this target) | `ATTACH DATABASE` creates a file in a web-served path | Stacked queries |
+
+The direct route was closed on this target. Python's `sqlite3` `execute()` runs only one statement per call, so stacked queries fail, and the auth bypass was the useful primitive. Recognising that early kept the effort on the path that could actually work.
+
+**Container, not host.** The strongest proof in this engagement was a file I used anyway: the service-account token at `/var/run/secrets/kubernetes.io/serviceaccount/token`. The kubelet mounts it only into Kubernetes pods. The standard checks that confirm it:
+
+- `KUBERNETES_SERVICE_HOST` in the environment, and a hostname that matches the pod name.
+- PID 1 is the application process, not `systemd` or `init`, and `ps` shows only a handful of processes.
+- The root filesystem is an `overlay` mount, and `/proc/self/status` shows a reduced `CapEff` set.
+- `/proc/1/cgroup` paths contain `kubepods` on cgroup v1. On cgroup v2 they often show only `0::/`, so this check alone isn't conclusive.
+- `/.dockerenv` is a Docker artefact. EKS runs containerd, so its absence proves nothing here. Relying on it alone gives a false "host" answer on modern clusters.
+
+Root inside the container is not root on the node. Reaching the node would take a privileged pod, a `hostPath` mount, or a host namespace. None of those were in scope, so the report treats the impact as **pod-level root plus cluster API access**.
+
+### 2. With root in a pod, how did you abuse RBAC to move to other pods and read secrets, and how should the developers close it?
+
+The chain used three permissions, each one more powerful than the last:
+
+1. **Enumerate before acting.** `kubectl` wasn't in the pod, so I called the API with raw `urllib` and the auto-mounted token. I posted a `SelfSubjectRulesReview`, the API behind `kubectl auth can-i --list`. The cluster returned the exact rule set for `pod-a-sa`, so I didn't need to guess names (F3).
+2. **Read the secret it was scoped to.** `get secrets resourceNames=[flag3]` is narrow, but it still discloses that one secret in full (F3).
+3. **Move laterally with `pods/exec`.** `create pods/exec` on `pod-b` is remote command execution in another workload. Exec is a streaming subresource: the API server expects a WebSocket upgrade with the `v4.channel.k8s.io` subprotocol, and the first byte of every frame is the channel ID (1 = stdout, 2 = stderr). Handling that framing correctly turned the permission into a working shell in pod-b (F4).
+4. **Escalate with `create pods`.** Permission to create pods in a namespace implicitly grants the permissions of every service account in that namespace. Any of them can be named in `serviceAccountName`. I proved this by getting a pod admitted under `flag-keeper` and recovering its token from `pods/log` (F5, partial).
+
+How to close it, in priority order:
+
+- `automountServiceAccountToken: false` on every workload that never calls the API. A Flask front-end never does.
+- Least privilege for workload service accounts: no `secrets`, `pods/exec`, `pods/log` or `create pods`. Replace on-demand pod creation with a controller or Job that uses a fixed PodSpec.
+- A NetworkPolicy that blocks application pods from reaching the API server. On its own, this stops F3 to F5.
+- A `ValidatingAdmissionPolicy` that restricts which `serviceAccountName` values a principal may use, and Pod Security Admission at the `restricted` level.
+- Audit logging for `secrets`, `pods/exec`, `pods/log` and `TokenRequest`, with alerts on any non-controller caller.
+
+### 3. How did you use AI during the assessment?
+
+I used Claude throughout the engagement, from reconnaissance to the final escalation attempt, as a pair-working assistant. My workflow:
+
+- **I drove; the model assisted.** I chose the next objective and supplied the context: the target's responses, error bodies and RBAC output. Claude proposed hypotheses and drafted commands and scripts.
+- **The target was the source of truth.** Every command ran against the live system, and the response, not the model's prediction, decided the next step. Nothing went into this report without evidence from the target.
+- **Diagnosis stayed with me.** The decisive moments were reading errors correctly. A `400` from `pods/exec` meant the wrong protocol, not missing permission. A `403` on pod creation came from the `candidate-quota` ResourceQuota at admission, after RBAC had already allowed the request. Both required understanding the Kubernetes request lifecycle (authentication, then authorization, then admission), which no suggestion can stand in for.
+- **Ownership.** I own every step in this report: I can explain why each one worked and what control would have stopped it. AI made the iteration faster. It did not replace the understanding.
+
+This is how I expect to work professionally: use AI tools openly to speed up the work, and verify everything they produce against the system in front of me.
 
 ---
 
